@@ -154,6 +154,22 @@ test('score: a judge that failed is reported with the reason its relay gave', ()
   assert.deepEqual(Object.keys(summaryOf(council, '1', 'score').judges), ['judge-a', 'judge-c']);
 });
 
+test('score: a whole reply counts even when its relay reports the run as failed', () => {
+  const { root, council } = setup();
+  const out = run(root, ['score', council, '1', evidence(root, 'e1', { 'cut.txt': 'judge-b:end' }), '--judges', JUDGES]);
+  assert.equal(out.code, 0, out.stderr);
+  assert.match(out.stdout, /judge-b: overall 7 \| layout 7 \| 1 findings \(1 high\) \(its relay reported "failed" after the reply was whole\)/);
+  assert.equal(summaryOf(council, '1', 'score').judges['judge-b'].scores.overall, 7);
+});
+
+test('score: a reply cut off inside its verdict has no verdict', () => {
+  const { root, council } = setup();
+  const out = run(root, ['score', council, '1', evidence(root, 'e1', { 'cut.txt': 'judge-b:middle' }), '--judges', JUDGES]);
+  assert.equal(out.code, 0, out.stderr);
+  assert.match(out.stdout, /judge-b: NO VERDICT \(the judge did not finish \(status "failed"\): error: stream disconnected before completion/);
+  assert.equal(summaryOf(council, '1', 'score').judges['judge-b'], undefined);
+});
+
 test('score: severities the brief does not define are called out', () => {
   const { root, council } = setup();
   const out = run(root, ['score', council, '1', evidence(root, 'e1', { 'severity.txt': 'critical' }), '--judges', JUDGES]);

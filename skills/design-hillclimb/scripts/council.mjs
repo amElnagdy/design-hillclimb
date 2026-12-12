@@ -162,25 +162,35 @@ function judgesWithResults(dir) {
   return fs.readdirSync(results, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
 }
 
-/** The last JSON block of one judge's reply that has `key`, or the reason there is no verdict. */
+/**
+ * The last JSON block of one judge's reply that has `key`, or the reason there is no verdict.
+ * A relay can report a run as unfinished after the judge already wrote its whole reply (a connection
+ * dropped at the end), so a closed, parseable verdict block counts whatever status the relay gave.
+ */
 function readReply(dir, judge, key) {
   const out = path.join(dir, 'results', judge);
   const resultPath = path.join(out, 'result.json');
   const finalPath = path.join(out, 'final.txt');
   const result = fs.existsSync(resultPath) ? JSON.parse(fs.readFileSync(resultPath, 'utf8')) : null;
-  const text = fs.existsSync(finalPath) ? fs.readFileSync(finalPath, 'utf8') : result?.finalMessage;
-  if (result && result.status && result.status !== 'completed') {
-    const tail = [].concat(result.stderrTail ?? []).join('\n').split('\n').map(line => line.trim()).filter(Boolean);
-    const said = tail.find(line => /error|quota|limit|denied|auth/i.test(line)) ?? tail.at(-1);
-    return { reason: `the judge did not finish (status "${result.status}")${said ? `: ${said.slice(0, 240)}` : ''}` };
-  }
-  if (!text) return { reason: 'no reply' };
+  const text = (fs.existsSync(finalPath) ? fs.readFileSync(finalPath, 'utf8') : '') || result?.finalMessage || '';
+  const unfinished = result?.status && result.status !== 'completed' ? result.status : null;
   const blocks = [...text.matchAll(/```json\s*([\s\S]*?)```/g)].map(match => match[1]).reverse();
   for (const block of blocks) {
     let doc;
     try { doc = JSON.parse(block); } catch { continue; }
-    if (doc && typeof doc === 'object' && key in doc) return { doc, warning: result?.readOnlyViolation === true ? 'EDITED FILES' : null };
+    if (!doc || typeof doc !== 'object' || !(key in doc)) continue;
+    const warnings = [
+      result?.readOnlyViolation === true && 'EDITED FILES',
+      unfinished && `(its relay reported "${unfinished}" after the reply was whole)`,
+    ].filter(Boolean);
+    return { doc, warning: warnings.join(' ') || null };
   }
+  if (unfinished) {
+    const tail = [].concat(result.stderrTail ?? []).join('\n').split('\n').map(line => line.trim()).filter(Boolean);
+    const said = tail.find(line => /error|quota|limit|denied|auth/i.test(line)) ?? tail.at(-1);
+    return { reason: `the judge did not finish (status "${unfinished}")${said ? `: ${said.slice(0, 240)}` : ''}` };
+  }
+  if (!text) return { reason: 'no reply' };
   return { reason: `no json block with "${key}" in the reply` };
 }
 
