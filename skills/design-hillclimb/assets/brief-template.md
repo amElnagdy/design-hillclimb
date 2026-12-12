@@ -17,7 +17,7 @@ This is a review, not an implementation task. Do not create, edit, or delete any
 
 ## Rubric
 
-Score each criterion 0 to 10 using these anchors:
+Use whole numbers from 0 to 10 for each criterion and overall. Apply these anchors.
 
 - **10**: you cannot name a concrete defect for this criterion that the evidence shows.
 - **8–9**: only minor polish defects.

@@ -8,9 +8,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const args = process.argv.slice(2);
-if (args.includes('--help')) { console.log('  --read-only   review only'); process.exit(0); }
-const flag = name => args[args.indexOf(name) + 1];
-const [brief, cwd, out, lane] = [fs.readFileSync(flag('--brief'), 'utf8'), flag('--cd'), flag('--out-dir'), flag('--lane')];
+if (args.includes('--help')) { console.log('  --read-only   review only, --model --effort'); process.exit(0); }
+const flag = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
+const brief = fs.readFileSync(flag('--brief'), 'utf8');
+const cwd = flag('--cd');
+const out = flag('--out-dir');
+const lane = flag('--lane') ?? path.basename(cwd);
+if (args.includes('--model') || lane === 'project-review') {
+  const model = args.includes('--lane') ? 'shadowed-global' : flag('--model');
+  fs.writeFileSync(path.join(out, 'dispatch.json'), JSON.stringify({ model, effort: flag('--effort'), readOnly: args.includes('--read-only') }));
+}
 const read = file => (fs.existsSync(path.join(cwd, file)) ? fs.readFileSync(path.join(cwd, file), 'utf8') : '');
 
 let doc;
@@ -19,7 +26,8 @@ if (brief.includes('which version is better')) {
   const worse = better === 'A' ? 'B' : 'A';
   doc = { better: { layout: better, overall: better }, why: 'fixture', regressions: [{ worse_in: worse, evidence: 'shot.png', what: 'clipped label' }] };
 } else {
-  const table = JSON.parse(read('scores.json') || '{}');
+  const replies = path.join(process.env.HOME, 'replies.json');
+  const table = JSON.parse(fs.existsSync(replies) ? fs.readFileSync(replies, 'utf8') : read('scores.json') || '{}');
   const scores = table[lane] ?? table.all ?? { layout: 7, overall: 7 };
   doc = { verdict: `${lane} thinks it is fine`, scores, findings: [{ criterion: 'layout', severity: read('severity.txt').trim() || 'high', evidence: 'shot.png', defect: 'clipped label', fix: 'widen it' }], strengths: [] };
 }

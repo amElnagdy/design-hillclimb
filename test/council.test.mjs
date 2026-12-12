@@ -31,7 +31,7 @@ function evidence(root, name, files = {}) {
 }
 
 function run(root, args, env = { DELEGATE_SKILLS_DIR: fixtures }) {
-  const out = spawnSync('node', [script, ...args], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: root, ...env } });
+  const out = spawnSync('node', [script, ...args], { encoding: 'utf8', cwd: root, env: { PATH: process.env.PATH, HOME: root, ...env } });
   return { code: out.status, stdout: out.stdout, stderr: out.stderr };
 }
 
@@ -91,8 +91,13 @@ test('score: a brief with an unfilled placeholder is refused', () => {
 
 test('noise: reports the furthest any score moved between two runs', () => {
   const { root, council } = setup();
-  run(root, ['score', council, '0', evidence(root, 'e0', { 'scores.json': { all: { layout: 7, clarity: 6, overall: 7 } } }), '--judges', JUDGES]);
-  run(root, ['score', council, '0b', evidence(root, 'e0b', { 'scores.json': { 'judge-a': { layout: 5, clarity: 6, overall: 6 }, all: { layout: 7, clarity: 6, overall: 7 } } }), '--judges', JUDGES]);
+  const shots = evidence(root, 'baseline');
+  const all = { layout: 7, clarity: 6, overall: 7 };
+  for (const [round, replies] of [['0', { all }], ['0b', { all, 'judge-a': { layout: 5, clarity: 6, overall: 6 } }]]) {
+    fs.writeFileSync(path.join(root, 'replies.json'), JSON.stringify(replies));
+    const scored = run(root, ['score', council, round, shots, '--judges', JUDGES]);
+    assert.equal(scored.code, 0, scored.stderr);
+  }
   const out = run(root, ['noise', council, '0', '0b']);
   assert.equal(out.code, 0, out.stderr);
   assert.match(out.stdout, /judge-a: layout 7 to 5, overall 7 to 6/);
@@ -175,4 +180,170 @@ test('score: severities the brief does not define are called out', () => {
   const out = run(root, ['score', council, '1', evidence(root, 'e1', { 'severity.txt': 'critical' }), '--judges', JUDGES]);
   assert.equal(out.code, 0, out.stderr);
   assert.match(out.stdout, /warning: judge-a marked findings "critical" instead of high, medium or low/);
+});
+
+// A retry must count both original replies, even if its own vote goes the other way.
+test('compare: retrying a missing judge preserves the majority and the blind assignments', () => {
+  const { root, council } = setup();
+  const kept = evidence(root, 'kept');
+  const next = evidence(root, 'new');
+  const compare = judges => run(root, ['compare', council, '1', kept, next, '--manual', '--judges', judges]);
+  const collect = () => run(root, ['collect', council, '1', 'compare']);
+  const dir = path.join(council, 'round-1', 'compare');
+  const mapping = () => JSON.parse(fs.readFileSync(path.join(dir, 'mapping.json'), 'utf8'));
+  function vote(judge, pick) {
+    const side = mapping()[judge].A === pick ? 'A' : 'B';
+    saveReply(dir, judge, { better: { layout: side, overall: side }, why: 'spacing', regressions: [] });
+  }
+  assert.equal(compare(JUDGES).code, 0);
+  const original = mapping();
+  vote('judge-a', 'kept');
+  vote('judge-c', 'kept');
+  collect();
+  assert.equal(summaryOf(council, '1', 'compare').preferred, 'incomplete');
+  assert.equal(compare('judge-b').code, 0);
+  assert.deepEqual(mapping(), original);
+  vote('judge-b', 'new');
+  assert.equal(collect().code, 0);
+  const summary = summaryOf(council, '1', 'compare');
+  assert.deepEqual(summary.picks, { new: 1, kept: 2, same: 0 });
+  assert.equal(summary.preferred, 'kept');
+  fs.writeFileSync(path.join(next, 'shot.png'), 'changed');
+  assert.notEqual(compare('judge-b').code, 0);
+  assert.deepEqual(summaryOf(council, '1', 'compare'), summary);
+});
+
+function saveReply(dir, judge, doc) {
+  fs.writeFileSync(path.join(dir, 'results', judge, 'final.txt'), '\x60\x60\x60json\n' + JSON.stringify(doc) + '\n\x60\x60\x60');
+}
+
+test('score: recollecting a broken reply cannot reuse a previously valid verdict', () => {
+  const { root, council } = setup();
+  const shots = evidence(root, 'evidence');
+  for (const round of ['0', '1']) {
+    const out = run(root, ['score', council, round, shots, '--judges', JUDGES]);
+    assert.equal(out.code, 0, out.stderr);
+  }
+  const dir = path.join(council, 'round-1', 'score');
+  saveReply(dir, 'judge-b', { scores: { layout: 15, overall: 7 } });
+  run(root, ['collect', council, '1', 'score']);
+  assert.ok(!fs.existsSync(path.join(dir, 'verdicts', 'judge-b.json')));
+  for (const command of ['noise', 'diff']) {
+    const out = run(root, [command, council, '0', '1']);
+    assert.notEqual(out.code, 0);
+    assert.match(out.stderr, /judge-b/);
+  }
+});
+
+for (const [reason, altered] of [
+  ['one judge skips layout', { 'judge-b': { clarity: 6, overall: 7 } }],
+  ['every judge skips layout', { all: { clarity: 6, overall: 7 } }],
+]) {
+  test(`diff and noise cannot clear a regression when ${reason}`, () => {
+    const { root, council } = setup();
+    const all = { clarity: 6, layout: 8, overall: 7 };
+    for (const [round, scores] of [['0', { all }], ['1', { all, ...altered }]]) {
+      const shots = evidence(root, 'shots' + round, { 'scores.json': scores });
+      run(root, ['score', council, round, shots, '--judges', JUDGES]);
+    }
+    for (const command of ['diff', 'noise']) {
+      const out = run(root, [command, council, '0', '1']);
+      assert.notEqual(out.code, 0);
+      assert.match(out.stderr, /layout/);
+    }
+  });
+}
+
+
+test('trusted project judge uses its own model and effort, even with a shadowed global lane', () => {
+  const { root, council } = setup();
+  const config = path.join(root, 'project.json');
+  const shots = evidence(root, 'shots');
+  const score = round => run(root, ['score', council, round, shots, '--judges', 'project-review']);
+  fs.writeFileSync(config, JSON.stringify({ trusted: true, model: 'project-model' }));
+  const first = score('0');
+  assert.equal(first.code, 0, first.stderr);
+  const dispatch = path.join(council, 'round-0/score/results/project-review/dispatch.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(dispatch, 'utf8')), { model: 'project-model', effort: 'high', readOnly: true });
+  fs.writeFileSync(config, JSON.stringify({ trusted: true, model: 'changed-model' }));
+  assert.notEqual(score('0b').code, 0);
+  assert.ok(!fs.existsSync(path.join(council, 'round-0b')));
+});
+
+test('untrusted project lanes cannot fall back to global judges', () => {
+  const { root, council } = setup();
+  fs.writeFileSync(path.join(root, 'project.json'), JSON.stringify({ model: 'project-model', trusted: false }));
+  const out = run(root, ['score', council, '1', evidence(root, 'shots'), '--judges', 'project-review']);
+  assert.notEqual(out.code, 0);
+  assert.match(out.stderr, /not trusted/);
+  assert.ok(!fs.existsSync(path.join(council, 'round-1')));
+});
+
+test('noise rejects changed evidence even with identical scores', () => {
+  const { root, council } = setup();
+  for (const round of ['0', '0b']) {
+    const shots = evidence(root, round, { 'shot.png': round });
+    const out = run(root, ['score', council, round, shots, '--judges', 'judge-a']);
+    assert.equal(out.code, 0, out.stderr);
+  }
+  const out = run(root, ['noise', council, '0', '0b']);
+  assert.notEqual(out.code, 0);
+  assert.match(out.stderr, /identical evidence/);
+});
+
+test('a blind vote must match both scored captures', () => {
+  const { root, council } = setup();
+  const a = evidence(root, 'a');
+  const b = evidence(root, 'b', { 'better.txt': 'yes' });
+  const c = evidence(root, 'c', { 'shot.png': 'unrelated' });
+  for (const [round, shots] of [['0', a], ['1', b]]) {
+    const out = run(root, ['score', council, round, shots, '--judges', 'judge-a']);
+    assert.equal(out.code, 0, out.stderr);
+  }
+  const compare = (kept, next) => run(root, ['compare', council, '1', kept, next, '--judges', 'judge-a']);
+  assert.notEqual(compare(a, c).code, 0);
+  assert.notEqual(compare(c, b).code, 0);
+  const other = run(root, ['score', council, '2', c, '--judges', 'judge-a']);
+  assert.equal(other.code, 0, other.stderr);
+  assert.equal(compare(c, b).code, 0);
+  assert.equal(run(root, ['diff', council, '2', '1', '--noise', '1']).code, 0);
+  const diff = run(root, ['diff', council, '0', '1', '--noise', '1']);
+  assert.notEqual(diff.code, 0);
+  assert.match(diff.stderr, /scored evidence/);
+});
+
+test('manual review with a frozen rubric cannot accept a missing key or a malformed findings list', () => {
+  const { root, council } = setup();
+  const out = run(root, ['score', council, 'review', evidence(root, 'shots'), '--manual', '--judges', 'a,b', '--criteria', 'clarity,layout']);
+  assert.equal(out.code, 0, out.stderr);
+  const dir = path.join(council, 'round-review', 'score');
+  saveReply(dir, 'a', { scores: { clarity: 9, overall: 9 } });
+  saveReply(dir, 'b', { scores: { clarity: 9, layout: 9, overall: 9 }, findings: 'none' });
+  assert.equal(run(root, ['collect', council, 'review', 'score']).code, 0);
+  const summary = summaryOf(council, 'review', 'score');
+  assert.equal(summary.complete, false);
+  assert.deepEqual(Object.keys(summary.noVerdict).sort(), ['a', 'b']);
+});
+
+test('a complete reply from a judge that edited files is disqualified', () => {
+  const { root, council } = setup();
+  const out = run(root, ['score', council, '0', evidence(root, 'shots'), '--judges', 'judge-a']);
+  assert.equal(out.code, 0, out.stderr);
+  const result = path.join(council, 'round-0/score/results/judge-a/result.json');
+  fs.writeFileSync(result, JSON.stringify({ status: 'completed', readOnlyViolation: true }));
+  const collected = run(root, ['collect', council, '0', 'score']);
+  assert.equal(collected.code, 0, collected.stderr);
+  assert.match(summaryOf(council, '0', 'score').noVerdict['judge-a'], /edited files/);
+});
+
+test('a changed scoring brief requires a new baseline', () => {
+  const { root, council } = setup();
+  const shots = evidence(root, 'shots');
+  const score = round => run(root, ['score', council, round, shots, '--judges', 'judge-a']);
+  assert.equal(score('0').code, 0);
+  fs.appendFileSync(path.join(council, 'brief.md'), 'Change how layout is scored.');
+  const repeated = score('0b');
+  assert.notEqual(repeated.code, 0);
+  assert.match(repeated.stderr, /brief changed/i);
+  assert.ok(!fs.existsSync(path.join(council, 'round-0b')));
 });
