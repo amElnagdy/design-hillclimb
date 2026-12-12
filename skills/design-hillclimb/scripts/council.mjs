@@ -128,13 +128,17 @@ function readBrief(council, name) {
   return text;
 }
 
+// Files an operating system adds when someone opens a folder (Finder, Explorer). They are not evidence:
+// judges do not get them and they do not count as a change to a capture.
+const isOsFile = name => ['.DS_Store', 'Thumbs.db', 'desktop.ini'].includes(name) || name.startsWith('._');
+
 /** A private directory for one judge: the evidence, the brief, and a git commit so the relay can detect writes. */
 function prepare(workDir, sources, brief) {
   fs.rmSync(workDir, { recursive: true, force: true });
   fs.mkdirSync(workDir, { recursive: true });
   for (const { from, to } of sources) {
     if (!fs.existsSync(from)) throw new CouncilError(`evidence directory not found: ${from}`);
-    fs.cpSync(from, path.join(workDir, to), { recursive: true });
+    fs.cpSync(from, path.join(workDir, to), { recursive: true, filter: source => source === from || !isOsFile(path.basename(source)) });
   }
   fs.writeFileSync(path.join(workDir, 'BRIEF.md'), brief);
   for (const args of [['init', '-q'], ['add', '-A'], ['-c', 'user.name=council', '-c', 'user.email=council@local', 'commit', '-qm', 'evidence']]) {
@@ -167,7 +171,7 @@ function fingerprint(location) {
   function visit(file) {
     const stat = fs.lstatSync(file);
     if (stat.isDirectory()) {
-      for (const name of fs.readdirSync(file).sort()) visit(path.join(file, name));
+      for (const name of fs.readdirSync(file).filter(entry => !isOsFile(entry)).sort()) visit(path.join(file, name));
     } else if (stat.isFile()) {
       hash.update(JSON.stringify([path.relative(location, file), stat.size])).update(fs.readFileSync(file));
     } else {
@@ -196,7 +200,8 @@ function rosterFor({ council, judges, flags, lanes }) {
     throw new CouncilError('Use unique criterion keys without overall.', 2);
   }
   const contract = { roster, criteria, briefs: saved?.briefs ?? {} };
-  if (saved && (!isDeepStrictEqual(saved.roster, roster) || !isDeepStrictEqual(saved.criteria, criteria))) {
+  // Criteria are frozen by --criteria or by the first complete scoring pass; until then a retry may still name them.
+  if (saved && (!isDeepStrictEqual(saved.roster, roster) || (saved.criteria && !isDeepStrictEqual(saved.criteria, criteria)))) {
     throw new CouncilError('Council settings or criteria changed. Start a fresh council directory and baseline.');
   }
   if (judges.some(j => !Object.hasOwn(roster, j))) throw new CouncilError('Judge outside the original council.');
@@ -344,9 +349,9 @@ function criterionError(scores, criteria) {
 }
 
 function scoreError(scores, criteria) {
-  if (!isScore(scores?.overall)) return 'no overall score from 0 to 10';
+  if (scores?.overall === undefined) return 'no overall score from 0 to 10';
   for (const [name, value] of Object.entries(scores)) {
-    if (!isScore(value)) return `score "${name}" is not a number from 0 to 10`;
+    if (!isScore(value)) return `score "${name}" is not a whole number from 0 to 10`;
   }
   return criterionError(scores, criteria);
 }

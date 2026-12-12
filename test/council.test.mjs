@@ -145,10 +145,10 @@ test('manual: prepares a folder per judge, then collect tallies the replies brou
   assert.match(out.stdout, /gpt: give it .*work\/gpt/);
   const reply = scores => `Here.\n\n\`\`\`json\n${JSON.stringify({ verdict: 'ok', scores, findings: [] })}\n\`\`\`\n`;
   fs.writeFileSync(path.join(council, 'round-1', 'score', 'results', 'gpt', 'final.txt'), reply({ layout: 9, overall: 9 }));
-  fs.writeFileSync(path.join(council, 'round-1', 'score', 'results', 'gemini', 'final.txt'), reply({ layout: 11, overall: 9 }));
+  fs.writeFileSync(path.join(council, 'round-1', 'score', 'results', 'gemini', 'final.txt'), reply({ layout: 7.5, overall: 9 }));
   const tally = run(root, ['collect', council, '1', 'score'], {});
   assert.match(tally.stdout, /gpt: overall 9 \| layout 9 \| 0 findings/);
-  assert.match(tally.stdout, /gemini: NO VERDICT \(score "layout" is not a number from 0 to 10\)/);
+  assert.match(tally.stdout, /gemini: NO VERDICT \(score "layout" is not a whole number from 0 to 10\)/);
 });
 
 test('score: a judge that failed is reported with the reason its relay gave', () => {
@@ -346,4 +346,33 @@ test('a changed scoring brief requires a new baseline', () => {
   assert.notEqual(repeated.code, 0);
   assert.match(repeated.stderr, /brief changed/i);
   assert.ok(!fs.existsSync(path.join(council, 'round-0b')));
+});
+
+test('files the operating system adds to an evidence folder are not evidence', () => {
+  const { root, council } = setup();
+  const kept = evidence(root, 'kept');
+  const next = evidence(root, 'next', { 'better.txt': 'yes' });
+  for (const [round, shots] of [['0', kept], ['1', next]]) {
+    const out = run(root, ['score', council, round, shots, '--judges', 'judge-a']);
+    assert.equal(out.code, 0, out.stderr);
+  }
+  fs.writeFileSync(path.join(kept, '.DS_Store'), 'written by Finder after the capture was scored');
+  const out = run(root, ['compare', council, '1', kept, next, '--judges', 'judge-a']);
+  assert.equal(out.code, 0, out.stderr);
+  const work = path.join(council, 'round-1', 'compare', 'work', 'judge-a');
+  for (const side of ['A', 'B']) assert.deepEqual(fs.readdirSync(path.join(work, side)).filter(name => name.startsWith('.')), []);
+  assert.equal(run(root, ['diff', council, '0', '1', '--noise', '1']).code, 0);
+});
+
+test('criteria can still be named on a retry until a scoring pass has set them', () => {
+  const { root, council } = setup();
+  const shots = evidence(root, 'shots', { 'failed.txt': 'judge-b' });
+  const first = run(root, ['score', council, '0', shots, '--judges', JUDGES]);
+  assert.equal(first.code, 0, first.stderr);
+  const retry = run(root, ['score', council, '0', shots, '--judges', 'judge-b', '--criteria', 'layout']);
+  assert.equal(retry.code, 0, retry.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(council, 'council.json'), 'utf8')).criteria, ['layout']);
+  const changed = run(root, ['score', council, '0', shots, '--judges', 'judge-b', '--criteria', 'clarity']);
+  assert.notEqual(changed.code, 0);
+  assert.match(changed.stderr, /criteria changed/);
 });
